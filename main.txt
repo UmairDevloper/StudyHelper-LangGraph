@@ -1,0 +1,7 @@
+State():
+    topic: str,
+    content: str,
+    collective_score: int,
+    questions: list[list],
+
+

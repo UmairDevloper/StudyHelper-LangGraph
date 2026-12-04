@@ -1,0 +1,8 @@
+langgraph	# Graph, routing, loops, interrupts, memory
+langchain-core	# Messages, prompts, tools, fake models
+langchain-groq	# Run a free local model
+langgraph-checkpoint-sqlite	 # Save state and memory to disk
+pydantic	# Structured output
+python-dotenv	 # Load environment variables from .env files
+pytest
+langchain-google-genai

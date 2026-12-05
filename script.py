@@ -154,6 +154,7 @@ def generate_syllabus(state: StudyHelperState):
         "If the topic is unfamiliar or ambiguous, state in one sentence what you assume "
         "it means and continue; do not ask questions."
     )
+    
     return {"context": invoke_text(get_model(MODEL_NAME), prompt)}
 
 
@@ -308,19 +309,86 @@ def ask_user(value):
             return reply
         print("Please type yes or no.")
 
+# Nodes whose text is streamed to the terminal, and the heading shown above each one.
+SECTION_TITLES = {
+    "generate_content": "STUDY MATERIAL",
+    "generate_revision": "REVISION GUIDE",
+}
 
-def show_results(result: dict):
-    total = len(result.get("quiz", []))
+
+def print_section_header(node: str):
     print("\n" + "=" * 60)
-    print(f"RESULTS (attempt {result['attempts']}): {result['quiz_score']}/{total}")
+    print(SECTION_TITLES[node])
     print("=" * 60)
-    for i, item in enumerate(result.get("feedback", []), start=1):
+
+
+def show_results(update: dict):
+    """Print the grading results. `update` is what the evaluate_quiz node returned."""
+    feedback = update.get("feedback", [])
+    print("\n" + "=" * 60)
+    print(
+        f"RESULTS (attempt {update['attempts']}): {update['quiz_score']}/{len(feedback)}"
+    )
+    print("=" * 60)
+    for i, item in enumerate(feedback, start=1):
         mark = "[OK]" if item["correct"] else "[X] "
         print(f"\n{i}. {mark} {item['question']}")
         if not item["correct"]:
             print(f"   Your answer: {item['user_answer'] or '(blank)'}")
             print(f"   Expected:    {item['reference']}")
         print(f"   {item['reason']}")
+    if update["quiz_score"] < PASS_MARK and update["attempts"] < MAX_ATTEMPTS:
+        print(
+            f"\nBelow the pass mark of {PASS_MARK} - writing a revision guide, then a new quiz."
+        )
+
+
+def stream_graph(workflow, payload, config):
+    """Run the graph until it finishes or pauses, printing text as it is generated.
+
+    Returns the value of the pending interrupt, or None when the graph has finished.
+    """
+    pending = None
+    open_node = None  # node whose text is streaming right now
+    streamed = set()  # nodes that streamed at least one token
+
+    for mode, data in workflow.stream(
+        payload, config, stream_mode=["messages", "updates"]
+    ):
+        if mode == "messages":
+            # data = (message_chunk, metadata); metadata says which node is calling the model
+            chunk, metadata = data
+            node = metadata.get("langgraph_node")
+            text = chunk.content
+            if node in SECTION_TITLES and isinstance(text, str) and text:
+                if open_node != node:
+                    print_section_header(node)
+                    open_node = node
+                    streamed.add(node)
+                print(text, end="", flush=True)
+            continue
+
+        # mode == "updates": a node finished, or the graph paused for input
+        if open_node:
+            print()  # end the streamed line
+            open_node = None
+
+        if "__interrupt__" in data:
+            pending = data["__interrupt__"][0].value
+            continue
+
+        for node, update in data.items():
+            update = update or {}
+            if node in SECTION_TITLES:
+                # Fallback: if the model did not stream, print the finished text instead.
+                if node not in streamed and update.get("context"):
+                    print_section_header(node)
+                    print(update["context"])
+                streamed.discard(node)
+            elif node == "evaluate_quiz":
+                show_results(update)
+
+    return pending
 
 
 def run_cli():
@@ -337,43 +405,28 @@ def run_cli():
 
     config = {"configurable": {"thread_id": str(uuid.uuid4())}}  # new thread every run
     payload = {"topic": topic}
-    shown_context = None
-    shown_attempts = 0
 
     print("\nGenerating your study material...")
     while True:
-        result = workflow.invoke(payload, config)
-
-        # Results come first: one invoke can grade a quiz, write a revision guide
-        # and generate the next quiz before pausing again.
-        if result.get("attempts", 0) > shown_attempts:
-            show_results(result)
-            shown_attempts = result["attempts"]
-            if result["quiz_score"] < PASS_MARK and shown_attempts < MAX_ATTEMPTS:
-                print(
-                    f"\nBelow the pass mark of {PASS_MARK} - here is a revision guide, then a new quiz."
-                )
-
-        context = result.get("context")
-        if context and context != shown_context:
-            title = "REVISION GUIDE" if shown_attempts > 0 else "STUDY MATERIAL"
-            print("\n" + "=" * 60)
-            print(title)
-            print("=" * 60)
-            print(context)
-            shown_context = context
-
-        interrupts = result.get("__interrupt__")
-        if not interrupts:
+        pending = stream_graph(workflow, payload, config)
+        if pending is None:
             break
-        payload = Command(resume=ask_user(interrupts[0].value))
 
+        reply = ask_user(pending)
+        if isinstance(reply, list):
+            print("\nGrading your answers...")
+        elif reply in {"yes", "y"}:
+            print("\nPreparing your quiz...")
+        payload = Command(resume=reply)
+
+    final = workflow.get_state(config).values
     print("\n" + "=" * 60)
-    if "quiz_score" in result:
-        total = len(result.get("quiz", []))
-        status = "Passed" if result["quiz_score"] >= PASS_MARK else "Not passed yet"
+    if "quiz_score" in final:
+        total = len(final.get("quiz", []))
+        status = "Passed" if final["quiz_score"] >= PASS_MARK else "Not passed yet"
         print(
-            f"Finished. Final score: {result['quiz_score']}/{total} after {result['attempts']} attempt(s). {status}."
+            f"Finished. Final score: {final['quiz_score']}/{total} "
+            f"after {final['attempts']} attempt(s). {status}."
         )
     else:
         print("Finished. Happy studying!")
